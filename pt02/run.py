@@ -9,9 +9,14 @@
 """
 
 import argparse
+import csv
 import json
+import math
+import os
 import random
 import re
+import time
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from urllib.request import urlretrieve
@@ -36,6 +41,8 @@ D_MODEL = 128
 N_LAYERS = 4
 N_HEADS = 4
 D_FF = 512
+LR = 0.001
+PROMPT = "князь андрей"
 
 
 # Загрузка и обработка корпуса
@@ -59,8 +66,7 @@ class BPETokenizer:
         )
 
         self.merges = [
-            tuple(pair)
-            for pair in data["merges"]
+            tuple(pair) for pair in data["merges"]
         ]
 
         self.ranks = {
@@ -132,7 +138,7 @@ class BPETokenizer:
         return text.replace("</w>", " ").strip()
 
 
-# Формирование обучающих батчей
+# Формирование случайных батчей
 def get_batch(data, batch_size, context, device):
 
     starts = torch.randint(
@@ -155,6 +161,9 @@ def get_batch(data, batch_size, context, device):
 # Многоголовое внимание с причинной маской
 class CausalSelfAttention(nn.Module):
 
+    mask: torch.Tensor
+
+
     def __init__(self, d_model, n_heads, context):
         super().__init__()
 
@@ -163,14 +172,11 @@ class CausalSelfAttention(nn.Module):
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
 
-        # Матрицы запросов, ключей и значений
         self.query = nn.Linear(d_model, d_model)
         self.key = nn.Linear(d_model, d_model)
         self.value = nn.Linear(d_model, d_model)
-
         self.output = nn.Linear(d_model, d_model)
 
-        # Маска запрещает смотреть на будущие токены
         mask = torch.tril(
             torch.ones(
                 context,
@@ -185,7 +191,6 @@ class CausalSelfAttention(nn.Module):
 
         batch, length, channels = x.shape
 
-        # Разделение на головы внимания
         q = self.query(x).reshape(
             batch, length,
             self.n_heads, self.head_dim
@@ -201,24 +206,19 @@ class CausalSelfAttention(nn.Module):
             self.n_heads, self.head_dim
         ).transpose(1, 2)
 
-        # Оценки внимания
         scores = (
             q @ k.transpose(-2, -1)
         ) / (self.head_dim ** 0.5)
 
-        # Применение причинной маски
         scores = scores.masked_fill(
             ~self.mask[:length, :length],
             float("-inf")
         )
 
-        # Преобразование оценок в вероятности
         weights = F.softmax(scores, dim=-1)
 
-        # Взвешенная сумма значений
         result = weights @ v
 
-        # Объединение голов
         result = result.transpose(1, 2)
 
         result = result.contiguous().reshape(
@@ -244,7 +244,7 @@ class FeedForward(nn.Module):
         return self.net(x)
 
 
-# Один блок трансформера
+# Блок трансформера
 class TransformerBlock(nn.Module):
 
     def __init__(self, d_model, n_heads,
@@ -268,12 +268,10 @@ class TransformerBlock(nn.Module):
 
     def forward(self, x):
 
-        # Внимание и остаточная связь
         x = x + self.attention(
             self.norm1(x)
         )
 
-        # Полносвязная сеть и остаточная связь
         x = x + self.feed_forward(
             self.norm2(x)
         )
@@ -295,7 +293,6 @@ class TinyTransformer(nn.Module):
 
         self.context = context
 
-        # Эмбеддинги токенов и позиций
         self.token_embedding = nn.Embedding(
             vocab_size,
             d_model
@@ -306,7 +303,6 @@ class TinyTransformer(nn.Module):
             d_model
         )
 
-        # Последовательность блоков
         self.blocks = nn.Sequential(
             *[
                 TransformerBlock(
@@ -329,7 +325,6 @@ class TinyTransformer(nn.Module):
 
         self.apply(self.init_weights)
 
-    # Инициализация случайных весов
     @staticmethod
     def init_weights(module):
 
@@ -350,7 +345,6 @@ class TinyTransformer(nn.Module):
                 std=0.02
             )
 
-    # Прямой проход нейросети
     def forward(self, ids):
 
         batch, length = ids.shape
@@ -372,23 +366,544 @@ class TinyTransformer(nn.Module):
         )
 
         x = tokens + pos
-
         x = self.blocks(x)
-
         x = self.norm(x)
 
-        logits = self.output(x)
-
-        return logits
+        return self.output(x)
 
 
-# Расчет ошибки предсказания
+# Расчет кросс-энтропии
 def calculate_loss(logits, targets):
 
     return F.cross_entropy(
         logits.reshape(-1, logits.size(-1)),
         targets.reshape(-1)
     )
+
+
+# Генерация текста
+@torch.no_grad()
+def generate(model, tokenizer, prompt,
+             max_new_tokens, temperature=1.0,
+             top_p=None, seed=SEED):
+
+    if temperature < 0:
+        raise ValueError(
+            "Некорректная температура"
+        )
+
+    if top_p is not None and not 0 < top_p <= 1:
+        raise ValueError("Некорректный top_p")
+
+    model.eval()
+
+    device = next(model.parameters()).device
+
+    rng = torch.Generator(device=device)
+    rng.manual_seed(seed)
+
+    prompt_words = re.findall(
+        r"[а-я]+(?:-[а-я]+)*",
+        prompt.lower().replace("ё", "е")
+    )
+
+    prompt_ids = tokenizer.encode(prompt_words)
+
+    ids = list(prompt_ids)
+    new_ids = []
+
+    for _ in range(max_new_tokens):
+
+        x = torch.tensor(
+            [ids[-model.context:]],
+            dtype=torch.long,
+            device=device
+        )
+
+        logits = model(x)[0, -1]
+
+        # Жадная генерация
+        if temperature == 0:
+
+            next_id = int(
+                torch.argmax(logits).item()
+            )
+
+        else:
+
+            logits = logits / temperature
+
+            # Nucleus sampling (top-p)
+            if top_p is not None:
+
+                sorted_logits, sorted_ids = (
+                    torch.sort(
+                        logits,
+                        descending=True
+                    )
+                )
+
+                probs = F.softmax(
+                    sorted_logits,
+                    dim=-1
+                )
+
+                cumulative = torch.cumsum(
+                    probs,
+                    dim=-1
+                )
+
+                remove = (
+                    cumulative - probs >= top_p
+                )
+
+                sorted_logits = (
+                    sorted_logits.masked_fill(
+                        remove,
+                        float("-inf")
+                    )
+                )
+
+                probs = F.softmax(
+                    sorted_logits,
+                    dim=-1
+                )
+
+                selected = torch.multinomial(
+                    probs,
+                    num_samples=1,
+                    generator=rng
+                )
+
+                next_id = int(
+                    sorted_ids[selected].item()
+                )
+
+            else:
+
+                probs = F.softmax(
+                    logits,
+                    dim=-1
+                )
+
+                next_id = int(
+                    torch.multinomial(
+                        probs,
+                        num_samples=1,
+                        generator=rng
+                    ).item()
+                )
+
+        ids.append(next_id)
+        new_ids.append(next_id)
+
+    return tokenizer.decode(ids), new_ids
+
+
+# Поиск первой повторившейся четверки токенов
+def first_repeat(ids):
+
+    seen = set()
+
+    for i in range(len(ids) - 3):
+
+        group = tuple(ids[i:i + 4])
+
+        if group in seen:
+            return i
+
+        seen.add(group)
+
+    return None
+
+
+# Оценка ошибки на фиксированных окнах
+@torch.no_grad()
+def evaluate_loss(model, windows):
+
+    model.eval()
+
+    x, y = windows
+
+    logits = model(x)
+
+    return calculate_loss(logits, y).item()
+
+
+# Сохранение JSON
+def save_json(filename, data):
+
+    path = ARTIFACTS / filename
+
+    path.write_text(
+        json.dumps(
+            data,
+            ensure_ascii=False,
+            indent=2
+        ),
+        encoding="utf-8"
+    )
+
+    print("Сохранено:", path)
+
+
+# Обучение модели
+def train_model(model, tokenizer,
+                train_data, val_data,
+                steps, batch_size,
+                interval, fast, device):
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LR
+    )
+
+    # Фиксированные окна для проверки
+    train_windows = get_batch(
+        train_data, 20, CONTEXT, device
+    )
+
+    val_windows = get_batch(
+        val_data, 20, CONTEXT, device
+    )
+
+    curve = []
+    samples = []
+
+    sample_steps = (
+        {0, 50, 100, steps}
+        if fast
+        else {0, 100, 500, steps}
+    )
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    started = time.perf_counter()
+
+    # Проверка до начала обучения
+    train_loss = evaluate_loss(
+        model, train_windows
+    )
+
+    val_loss = evaluate_loss(
+        model, val_windows
+    )
+
+    curve.append({
+        "step": 0,
+        "train_loss": train_loss,
+        "val_loss": val_loss
+    })
+
+    print(
+        f"Шаг 0/{steps} | "
+        f"train_loss={train_loss:.4f} | "
+        f"val_loss={val_loss:.4f}",
+        flush=True
+    )
+
+    text, _ = generate(
+        model,
+        tokenizer,
+        PROMPT,
+        max_new_tokens=60,
+        temperature=0.8
+    )
+
+    samples.append({
+        "step": 0,
+        "text": text
+    })
+
+    print("\nОбразец на шаге 0:", text)
+
+    accumulated_loss = 0.0
+    accumulated_steps = 0
+
+    # Основной цикл обучения
+    for step in range(1, steps + 1):
+
+        model.train()
+
+        x, y = get_batch(
+            train_data,
+            batch_size,
+            CONTEXT,
+            device
+        )
+
+        optimizer.zero_grad(set_to_none=True)
+
+        logits = model(x)
+
+        loss = calculate_loss(logits, y)
+
+        loss.backward()
+
+        optimizer.step()
+
+        accumulated_loss += loss.item()
+        accumulated_steps += 1
+
+        # Запись кривой обучения
+        if step % interval == 0 or step == steps:
+
+            train_loss = (
+                accumulated_loss
+                / accumulated_steps
+            )
+
+            val_loss = evaluate_loss(
+                model,
+                val_windows
+            )
+
+            curve.append({
+                "step": step,
+                "train_loss": train_loss,
+                "val_loss": val_loss
+            })
+
+            elapsed = (
+                time.perf_counter() - started
+            )
+
+            print(
+                f"Шаг {step}/{steps} | "
+                f"train_loss={train_loss:.4f} | "
+                f"val_loss={val_loss:.4f} | "
+                f"время={elapsed:.1f} сек.",
+                flush=True
+            )
+
+            accumulated_loss = 0.0
+            accumulated_steps = 0
+
+        # Промежуточные образцы генерации
+        if step in sample_steps:
+
+            text, _ = generate(
+                model,
+                tokenizer,
+                PROMPT,
+                max_new_tokens=60,
+                temperature=0.8
+            )
+
+            samples.append({
+                "step": step,
+                "text": text
+            })
+
+            print(
+                f"\nОбразец на шаге {step}:",
+                text,
+                flush=True
+            )
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+    train_minutes = (
+        time.perf_counter() - started
+    ) / 60
+
+    # Сохранение кривой обучения
+    with (ARTIFACTS / "train_curve.csv").open(
+        "w",
+        encoding="utf-8",
+        newline=""
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "step",
+                "train_loss",
+                "val_loss"
+            ]
+        )
+
+        writer.writeheader()
+        writer.writerows(curve)
+
+    save_json("samples.json", {
+        "prompt": PROMPT,
+        "temperature": 0.8,
+        "samples": samples
+    })
+
+    return train_minutes
+
+
+# Итоговое сравнение режимов генерации
+def generation_experiment(model, tokenizer, fast):
+
+    max_new_tokens = 40 if fast else 80
+
+    modes = [
+        ("greedy", 0.0, None),
+        ("t0.7", 0.7, None),
+        ("t1.5", 1.5, None),
+        ("top_p0.9", 1.0, 0.9)
+    ]
+
+    runs = []
+
+    print("\nИтоговая генерация:")
+
+    for name, temperature, top_p in modes:
+
+        text, ids = generate(
+            model,
+            tokenizer,
+            PROMPT,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p
+        )
+
+        result = {
+            "name": name,
+            "temperature": temperature,
+            "top_p": top_p,
+            "text": text,
+            "ids": ids,
+            "n_tokens": len(ids)
+        }
+
+        if name == "greedy":
+
+            result["loop_start"] = (
+                first_repeat(ids)
+            )
+
+        runs.append(result)
+
+        print(f"\nРежим: {name}")
+        print(text)
+
+        if name == "greedy":
+
+            print(
+                "Начало зацикливания:",
+                result["loop_start"]
+            )
+
+    save_json("generation.json", {
+        "model": "tiny",
+        "prompt": PROMPT,
+        "max_new_tokens": max_new_tokens,
+        "runs": runs
+    })
+
+
+# Оценка биграммной модели
+def evaluate_bigram(train_words, eval_words):
+
+    alpha = 0.01
+
+    vocab_size = len(set(train_words)) + 1
+
+    bigrams = Counter(
+        zip(train_words, train_words[1:])
+    )
+
+    contexts = Counter(train_words[:-1])
+
+    total_nats = 0.0
+
+    for prev, word in zip(
+        eval_words,
+        eval_words[1:]
+    ):
+
+        probability = (
+            bigrams[(prev, word)] + alpha
+        ) / (
+            contexts[prev]
+            + alpha * vocab_size
+        )
+
+        total_nats -= math.log(probability)
+
+    nats_per_word = (
+        total_nats / len(eval_words)
+    )
+
+    return {
+        "tokens": len(eval_words) - 1,
+        "nats_total": total_nats,
+        "nats_per_word": nats_per_word,
+        "ppl_per_word": math.exp(nats_per_word),
+        "alpha": alpha
+    }
+
+
+# Оценка трансформера на том же тексте
+@torch.no_grad()
+def evaluate_transformer(model, tokenizer,
+                         eval_words, device):
+
+    model.eval()
+
+    ids = torch.tensor(
+        tokenizer.encode(eval_words),
+        dtype=torch.long,
+        device=device
+    )
+
+    total_nats = 0.0
+    token_count = 0
+
+    stride = CONTEXT // 2
+
+    # Перекрывающиеся окна сохраняют часть контекста.
+    # Каждый целевой токен учитывается только один раз.
+    for start in range(1, len(ids), stride):
+
+        end = min(
+            start + stride,
+            len(ids)
+        )
+
+        left = max(
+            0,
+            end - 1 - CONTEXT
+        )
+
+        x = ids[left:end - 1].unsqueeze(0)
+
+        logits = model(x)[0]
+
+        offset = start - left - 1
+
+        logits = logits[offset:]
+
+        targets = ids[start:end]
+
+        loss = F.cross_entropy(
+            logits,
+            targets,
+            reduction="sum"
+        )
+
+        total_nats += loss.item()
+        token_count += len(targets)
+
+    assert token_count == len(ids) - 1
+
+    nats_per_word = (
+        total_nats / len(eval_words)
+    )
+
+    return {
+        "tokens": token_count,
+        "nats_total": total_nats,
+        "nats_per_word": nats_per_word,
+        "ppl_per_word": math.exp(nats_per_word)
+    }
 
 
 def main() -> None:
@@ -420,15 +935,34 @@ def main() -> None:
         else "cpu"
     )
 
+    if device.type == "cuda":
+
+        torch.cuda.manual_seed_all(SEED)
+
+        torch.set_float32_matmul_precision(
+            "high"
+        )
+
+    else:
+
+        torch.set_num_threads(
+            min(4, os.cpu_count() or 1)
+        )
+
+    steps = 200 if args.fast else 2000
+    batch_size = 16 if args.fast else 32
+    interval = 25 if args.fast else 100
+
     print("Устройство:", device)
 
     if device.type == "cuda":
+
         print(
             "Видеокарта:",
             torch.cuda.get_device_name(0)
         )
 
-    # 1. Подготовка корпуса
+    # 1. Подготовка данных
     words = load_corpus()
 
     split = int(len(words) * 0.9)
@@ -436,19 +970,13 @@ def main() -> None:
     train_words = words[:split]
     val_words = words[split:]
 
-    print("\nВсего слов:", len(words))
-    print("Обучающая выборка:", len(train_words))
-    print("Проверочная выборка:", len(val_words))
-
     tokenizer = BPETokenizer(args.bpe, words)
 
     vocab_size = len(tokenizer.vocab)
 
-    print("\nРазмер словаря:", vocab_size)
-    print(
-        "Количество слияний BPE:",
-        len(tokenizer.merges)
-    )
+    print("\nВсего слов:", len(words))
+    print("Размер словаря:", vocab_size)
+    print("Слияний BPE:", len(tokenizer.merges))
 
     print("\nТокенизация корпуса...")
 
@@ -475,91 +1003,118 @@ def main() -> None:
         for p in model.parameters()
     )
 
-    print("\nКонфигурация трансформера:")
-    print("Размер эмбеддинга:", D_MODEL)
-    print("Количество слоев:", N_LAYERS)
-    print("Количество голов:", N_HEADS)
-    print("Размер Feed Forward:", D_FF)
-    print("Размер контекста:", CONTEXT)
-    print("Количество параметров:", n_params)
+    print("\nКоличество параметров:", n_params)
 
-    # 3. Проверка прямого прохода
-    batch_size = 16 if args.fast else 32
+    # 3. Обучение
+    print("\nНачинаем обучение...")
+    print("Количество шагов:", steps)
+    print("Размер батча:", batch_size)
+    print("Learning rate:", LR)
 
-    x, y = get_batch(
+    train_minutes = train_model(
+        model,
+        tokenizer,
         train_data,
+        val_data,
+        steps,
         batch_size,
-        CONTEXT,
+        interval,
+        args.fast,
         device
     )
 
-    logits = model(x)
-
-    print("\nПроверка размерностей:")
-    print("Вход:", x.shape)
-    print("Цели:", y.shape)
-    print("Логиты:", logits.shape)
-
-    assert logits.shape == (
-        batch_size,
-        CONTEXT,
-        vocab_size
+    print(
+        "\nВремя обучения:",
+        round(train_minutes, 2),
+        "мин."
     )
 
-    # 4. Проверка начальной ошибки
-    loss = calculate_loss(logits, y)
+    # 4. Сохранение конфигурации
+    save_json("tiny_config.json", {
+        "vocab_size": vocab_size,
+        "d_model": D_MODEL,
+        "n_layers": N_LAYERS,
+        "n_heads": N_HEADS,
+        "d_ff": D_FF,
+        "context": CONTEXT,
+        "n_params": n_params,
+        "steps": steps,
+        "batch": batch_size,
+        "lr": LR,
+        "seed": SEED,
+        "train_tokens": len(train_data),
+        "val_tokens": len(val_data),
+        "bpe_merges": len(tokenizer.merges),
+        "train_minutes": train_minutes,
+        "device": str(device)
+    })
 
-    print("\nНачальный loss:", loss.item())
-
-    # Проверка обратного распространения
-    loss.backward()
-
-    gradients_ok = all(
-        p.grad is not None
-        and torch.isfinite(p.grad).all().item()
-        for p in model.parameters()
+    # 5. Четыре режима генерации
+    generation_experiment(
+        model,
+        tokenizer,
+        args.fast
     )
+
+    # 6. Сравнение моделей
+    eval_words = val_words[
+        :300 if args.fast else 2000
+    ]
+
+    bigram_result = evaluate_bigram(
+        train_words,
+        eval_words
+    )
+
+    tiny_result = evaluate_transformer(
+        model,
+        tokenizer,
+        eval_words,
+        device
+    )
+
+    save_json("eval.json", {
+        "words": len(eval_words),
+        "bigram": bigram_result,
+        "tiny": tiny_result
+    })
+
+    print("\nСравнение моделей:")
+    print("Количество слов:", len(eval_words))
 
     print(
-        "Проверка градиентов:",
-        gradients_ok
-    )
-
-    assert gradients_ok
-
-    model.zero_grad(set_to_none=True)
-
-    # 5. Проверка причинной маски
-    model.eval()
-
-    with torch.no_grad():
-
-        original = x[:1].clone()
-
-        changed = original.clone()
-
-        changed[:, CONTEXT // 2:] = (
-            changed[:, CONTEXT // 2:] + 1
-        ) % vocab_size
-
-        out1 = model(original)
-        out2 = model(changed)
-
-        mask_ok = torch.allclose(
-            out1[:, :CONTEXT // 2],
-            out2[:, :CONTEXT // 2],
-            atol=1e-5,
-            rtol=1e-4
+        "Биграммная модель, нат/слово:",
+        round(
+            bigram_result["nats_per_word"],
+            4
         )
-
-    print(
-        "Проверка причинной маски:",
-        mask_ok
     )
 
-    assert mask_ok
+    print(
+        "Трансформер, нат/слово:",
+        round(
+            tiny_result["nats_per_word"],
+            4
+        )
+    )
 
-    print("\nАрхитектура трансформера готова.")
+    print(
+        "Перплексия биграммной модели:",
+        round(
+            bigram_result["ppl_per_word"],
+            2
+        )
+    )
+
+    print(
+        "Перплексия трансформера:",
+        round(
+            tiny_result["ppl_per_word"],
+            2
+        )
+    )
+
+    print("\nЛабораторная работа №2 завершена.")
 
 
 if __name__ == "__main__":
