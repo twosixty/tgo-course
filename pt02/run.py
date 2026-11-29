@@ -17,6 +17,8 @@ from pathlib import Path
 from urllib.request import urlretrieve
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 HERE = Path(__file__).resolve().parent
 ARTIFACTS = HERE / "artifacts"
@@ -30,6 +32,10 @@ CORPUS_URL = (
 
 SEED = 42
 CONTEXT = 128
+D_MODEL = 128
+N_LAYERS = 4
+N_HEADS = 4
+D_FF = 512
 
 
 # Загрузка и обработка корпуса
@@ -44,7 +50,7 @@ def load_corpus():
     return re.findall(r"[а-я]+(?:-[а-я]+)*", text)
 
 
-# Загрузка токенизатора из первой работы
+# Токенизатор BPE из первой работы
 class BPETokenizer:
 
     def __init__(self, path, words):
@@ -62,7 +68,6 @@ class BPETokenizer:
             for rank, pair in enumerate(self.merges)
         }
 
-        # Восстановление словаря BPE
         vocab = {
             char
             for word in words
@@ -86,7 +91,6 @@ class BPETokenizer:
             for token, i in self.stoi.items()
         }
 
-    # Разбиение слова на BPE-токены
     @lru_cache(maxsize=None)
     def encode_word(self, word):
         symbols = list(word) + ["</w>"]
@@ -113,7 +117,6 @@ class BPETokenizer:
 
         return tuple(symbols)
 
-    # Преобразование слов в номера токенов
     def encode(self, words):
         return [
             self.stoi[token]
@@ -121,7 +124,6 @@ class BPETokenizer:
             for token in self.encode_word(word)
         ]
 
-    # Обратное преобразование токенов в текст
     def decode(self, ids):
         text = "".join(
             self.itos[i] for i in ids
@@ -130,7 +132,7 @@ class BPETokenizer:
         return text.replace("</w>", " ").strip()
 
 
-# Создание обучающих окон
+# Формирование обучающих батчей
 def get_batch(data, batch_size, context, device):
 
     starts = torch.randint(
@@ -148,6 +150,245 @@ def get_batch(data, batch_size, context, device):
     y = data[positions + 1]
 
     return x.to(device), y.to(device)
+
+
+# Многоголовое внимание с причинной маской
+class CausalSelfAttention(nn.Module):
+
+    def __init__(self, d_model, n_heads, context):
+        super().__init__()
+
+        assert d_model % n_heads == 0
+
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+
+        # Матрицы запросов, ключей и значений
+        self.query = nn.Linear(d_model, d_model)
+        self.key = nn.Linear(d_model, d_model)
+        self.value = nn.Linear(d_model, d_model)
+
+        self.output = nn.Linear(d_model, d_model)
+
+        # Маска запрещает смотреть на будущие токены
+        mask = torch.tril(
+            torch.ones(
+                context,
+                context,
+                dtype=torch.bool
+            )
+        )
+
+        self.register_buffer("mask", mask)
+
+    def forward(self, x):
+
+        batch, length, channels = x.shape
+
+        # Разделение на головы внимания
+        q = self.query(x).reshape(
+            batch, length,
+            self.n_heads, self.head_dim
+        ).transpose(1, 2)
+
+        k = self.key(x).reshape(
+            batch, length,
+            self.n_heads, self.head_dim
+        ).transpose(1, 2)
+
+        v = self.value(x).reshape(
+            batch, length,
+            self.n_heads, self.head_dim
+        ).transpose(1, 2)
+
+        # Оценки внимания
+        scores = (
+            q @ k.transpose(-2, -1)
+        ) / (self.head_dim ** 0.5)
+
+        # Применение причинной маски
+        scores = scores.masked_fill(
+            ~self.mask[:length, :length],
+            float("-inf")
+        )
+
+        # Преобразование оценок в вероятности
+        weights = F.softmax(scores, dim=-1)
+
+        # Взвешенная сумма значений
+        result = weights @ v
+
+        # Объединение голов
+        result = result.transpose(1, 2)
+
+        result = result.contiguous().reshape(
+            batch, length, channels
+        )
+
+        return self.output(result)
+
+
+# Полносвязная сеть
+class FeedForward(nn.Module):
+
+    def __init__(self, d_model, d_ff):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Linear(d_ff, d_model)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+# Один блок трансформера
+class TransformerBlock(nn.Module):
+
+    def __init__(self, d_model, n_heads,
+                 d_ff, context):
+
+        super().__init__()
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+        self.attention = CausalSelfAttention(
+            d_model,
+            n_heads,
+            context
+        )
+
+        self.feed_forward = FeedForward(
+            d_model,
+            d_ff
+        )
+
+    def forward(self, x):
+
+        # Внимание и остаточная связь
+        x = x + self.attention(
+            self.norm1(x)
+        )
+
+        # Полносвязная сеть и остаточная связь
+        x = x + self.feed_forward(
+            self.norm2(x)
+        )
+
+        return x
+
+
+# Полная архитектура трансформера
+class TinyTransformer(nn.Module):
+
+    def __init__(self, vocab_size,
+                 d_model=D_MODEL,
+                 n_layers=N_LAYERS,
+                 n_heads=N_HEADS,
+                 d_ff=D_FF,
+                 context=CONTEXT):
+
+        super().__init__()
+
+        self.context = context
+
+        # Эмбеддинги токенов и позиций
+        self.token_embedding = nn.Embedding(
+            vocab_size,
+            d_model
+        )
+
+        self.position_embedding = nn.Embedding(
+            context,
+            d_model
+        )
+
+        # Последовательность блоков
+        self.blocks = nn.Sequential(
+            *[
+                TransformerBlock(
+                    d_model,
+                    n_heads,
+                    d_ff,
+                    context
+                )
+                for _ in range(n_layers)
+            ]
+        )
+
+        self.norm = nn.LayerNorm(d_model)
+
+        self.output = nn.Linear(
+            d_model,
+            vocab_size,
+            bias=False
+        )
+
+        self.apply(self.init_weights)
+
+    # Инициализация случайных весов
+    @staticmethod
+    def init_weights(module):
+
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(
+                module.weight,
+                mean=0.0,
+                std=0.02
+            )
+
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(
+                module.weight,
+                mean=0.0,
+                std=0.02
+            )
+
+    # Прямой проход нейросети
+    def forward(self, ids):
+
+        batch, length = ids.shape
+
+        if length > self.context:
+            raise ValueError(
+                "Превышен размер контекста"
+            )
+
+        positions = torch.arange(
+            length,
+            device=ids.device
+        )
+
+        tokens = self.token_embedding(ids)
+
+        pos = self.position_embedding(
+            positions
+        )
+
+        x = tokens + pos
+
+        x = self.blocks(x)
+
+        x = self.norm(x)
+
+        logits = self.output(x)
+
+        return logits
+
+
+# Расчет ошибки предсказания
+def calculate_loss(logits, targets):
+
+    return F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)),
+        targets.reshape(-1)
+    )
 
 
 def main() -> None:
@@ -175,15 +416,19 @@ def main() -> None:
     torch.manual_seed(SEED)
 
     device = torch.device(
-        "cuda" if torch.cuda.is_available() else "cpu"
+        "cuda" if torch.cuda.is_available()
+        else "cpu"
     )
 
     print("Устройство:", device)
 
     if device.type == "cuda":
-        print("Видеокарта:", torch.cuda.get_device_name(0))
+        print(
+            "Видеокарта:",
+            torch.cuda.get_device_name(0)
+        )
 
-    # Разделение корпуса
+    # 1. Подготовка корпуса
     words = load_corpus()
 
     split = int(len(words) * 0.9)
@@ -195,48 +440,50 @@ def main() -> None:
     print("Обучающая выборка:", len(train_words))
     print("Проверочная выборка:", len(val_words))
 
-    # Загрузка BPE
     tokenizer = BPETokenizer(args.bpe, words)
 
-    print("\nКоличество слияний BPE:",
-          len(tokenizer.merges))
+    vocab_size = len(tokenizer.vocab)
 
-    print("Размер словаря:",
-          len(tokenizer.vocab))
+    print("\nРазмер словаря:", vocab_size)
+    print(
+        "Количество слияний BPE:",
+        len(tokenizer.merges)
+    )
 
-    # Токенизация корпуса
     print("\nТокенизация корпуса...")
 
-    train_ids = tokenizer.encode(train_words)
-    val_ids = tokenizer.encode(val_words)
-
     train_data = torch.tensor(
-        train_ids, dtype=torch.long
+        tokenizer.encode(train_words),
+        dtype=torch.long
     )
 
     val_data = torch.tensor(
-        val_ids, dtype=torch.long
+        tokenizer.encode(val_words),
+        dtype=torch.long
     )
 
     print("Обучающих токенов:", len(train_data))
     print("Проверочных токенов:", len(val_data))
-    print("Всего токенов:",
-          len(train_data) + len(val_data))
 
-    # Проверка токенизатора
-    prompt = ["князь", "андрей"]
+    # 2. Создание трансформера
+    model = TinyTransformer(
+        vocab_size=vocab_size
+    ).to(device)
 
-    ids = tokenizer.encode(prompt)
+    n_params = sum(
+        p.numel()
+        for p in model.parameters()
+    )
 
-    print("\nПроверка токенизатора:")
-    print("Исходный текст:", " ".join(prompt))
-    print("Номера токенов:", ids)
-    print("Восстановленный текст:",
-          tokenizer.decode(ids))
+    print("\nКонфигурация трансформера:")
+    print("Размер эмбеддинга:", D_MODEL)
+    print("Количество слоев:", N_LAYERS)
+    print("Количество голов:", N_HEADS)
+    print("Размер Feed Forward:", D_FF)
+    print("Размер контекста:", CONTEXT)
+    print("Количество параметров:", n_params)
 
-    assert tokenizer.decode(ids) == " ".join(prompt)
-
-    # Проверка формирования батча
+    # 3. Проверка прямого прохода
     batch_size = 16 if args.fast else 32
 
     x, y = get_batch(
@@ -246,14 +493,73 @@ def main() -> None:
         device
     )
 
-    print("\nРазмер входного тензора:", x.shape)
-    print("Размер целевого тензора:", y.shape)
+    logits = model(x)
 
-    print("Устройство тензора:", x.device)
+    print("\nПроверка размерностей:")
+    print("Вход:", x.shape)
+    print("Цели:", y.shape)
+    print("Логиты:", logits.shape)
 
-    assert torch.equal(x[:, 1:], y[:, :-1])
+    assert logits.shape == (
+        batch_size,
+        CONTEXT,
+        vocab_size
+    )
 
-    print("\nПодготовка данных завершена.")
+    # 4. Проверка начальной ошибки
+    loss = calculate_loss(logits, y)
+
+    print("\nНачальный loss:", loss.item())
+
+    # Проверка обратного распространения
+    loss.backward()
+
+    gradients_ok = all(
+        p.grad is not None
+        and torch.isfinite(p.grad).all().item()
+        for p in model.parameters()
+    )
+
+    print(
+        "Проверка градиентов:",
+        gradients_ok
+    )
+
+    assert gradients_ok
+
+    model.zero_grad(set_to_none=True)
+
+    # 5. Проверка причинной маски
+    model.eval()
+
+    with torch.no_grad():
+
+        original = x[:1].clone()
+
+        changed = original.clone()
+
+        changed[:, CONTEXT // 2:] = (
+            changed[:, CONTEXT // 2:] + 1
+        ) % vocab_size
+
+        out1 = model(original)
+        out2 = model(changed)
+
+        mask_ok = torch.allclose(
+            out1[:, :CONTEXT // 2],
+            out2[:, :CONTEXT // 2],
+            atol=1e-5,
+            rtol=1e-4
+        )
+
+    print(
+        "Проверка причинной маски:",
+        mask_ok
+    )
+
+    assert mask_ok
+
+    print("\nАрхитектура трансформера готова.")
 
 
 if __name__ == "__main__":
